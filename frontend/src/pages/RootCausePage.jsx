@@ -61,7 +61,12 @@ export default function RootCausePage() {
         </form>
 
         <div className="glass-card p-5 space-y-3">
-          <h2 className="text-sm font-semibold text-white">Diagnostic Evidence</h2>
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-white">Diagnostic Evidence</h2>
+            <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 font-semibold">
+              RULE-BASED HYDRAULIC (NOT ML)
+            </span>
+          </div>
           {result ? (
             <div className="space-y-3 text-xs">
               <div className="text-base font-bold text-emerald-300">Most Likely: {result.primary_cause} ({result.confidence}%)</div>
