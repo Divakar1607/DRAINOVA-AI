@@ -4,15 +4,20 @@ from __future__ import annotations
 import csv
 import io
 import json
-from datetime import datetime, timezone
+import os
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+import httpx
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import Response, StreamingResponse
+from jose import JWTError, jwt
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from .auth import (
+    ALGORITHM,
+    SECRET_KEY,
     create_access_token,
     get_password_hash,
     require_roles,
@@ -36,9 +41,81 @@ from .database import (
     get_db,
 )
 from .ml_engine import ml_engine
+from .mqtt_client import get_mqtt_status
 from .reports import generate_pdf_report
 
 router = APIRouter(prefix="/api", tags=["DrainGuard Enterprise"])
+
+
+class TelemetryConnectionManager:
+    def __init__(self) -> None:
+        self.active: List[WebSocket] = []
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        if ws not in self.active:
+            self.active.append(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        if ws in self.active:
+            self.active.remove(ws)
+
+    async def broadcast(self, payload: dict) -> None:
+        dead = []
+        for ws in self.active:
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.disconnect(ws)
+
+
+ws_manager = TelemetryConnectionManager()
+
+
+@router.websocket("/ws/telemetry")
+async def websocket_telemetry(ws: WebSocket, token: Optional[str] = Query(None), db: Session = Depends(get_db)):
+    if not token:
+        await ws.close(code=1008)
+        return
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        if not payload.get("sub"):
+            await ws.close(code=1008)
+            return
+    except JWTError:
+        await ws.close(code=1008)
+        return
+
+    await ws_manager.connect(ws)
+    try:
+        locs = db.query(DrainageLocation).all()
+        await ws.send_json(
+            {
+                "type": "snapshot",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "locations": [
+                    {
+                        "id": l.id,
+                        "code": l.code,
+                        "name": l.name,
+                        "water_level_pct": l.water_level_pct,
+                        "flow_rate_lpm": l.flow_rate_lpm,
+                        "blockage_pct": l.blockage_pct,
+                        "risk_level": l.risk_level,
+                        "status": l.status,
+                    }
+                    for l in locs
+                ],
+            }
+        )
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(ws)
+    except Exception:
+        ws_manager.disconnect(ws)
 
 
 # ---------------------------------------------------------------------------
@@ -130,6 +207,13 @@ class SettingUpdate(BaseModel):
     value: str
 
 
+class UserUpdateRequest(BaseModel):
+    full_name: Optional[str] = None
+    email: Optional[str] = None
+    role: Optional[str] = None
+    is_active: Optional[bool] = None
+
+
 # ---------------------------------------------------------------------------
 # Auth & User Management
 # ---------------------------------------------------------------------------
@@ -201,17 +285,93 @@ def list_users(db: Session = Depends(get_db), _: User = Depends(require_roles("A
     ]
 
 
+@router.post("/users")
+def create_user(req: RegisterRequest, db: Session = Depends(get_db), _: User = Depends(require_roles("ADMIN"))):
+    if db.query(User).filter((User.username == req.username) | (User.email == req.email)).first():
+        raise HTTPException(status_code=400, detail="Username or email already exists")
+    role = req.role.upper() if req.role.upper() in ("ADMIN", "OPERATOR", "VIEWER") else "VIEWER"
+    u = User(
+        username=req.username,
+        email=req.email,
+        full_name=req.full_name,
+        hashed_password=get_password_hash(req.password),
+        role=role,
+    )
+    db.add(u)
+    db.commit()
+    db.refresh(u)
+    return {"id": u.id, "username": u.username, "email": u.email, "full_name": u.full_name, "role": u.role, "is_active": u.is_active}
+
+
+@router.patch("/users/{user_id}")
+def update_user(
+    user_id: int,
+    req: UserUpdateRequest,
+    db: Session = Depends(get_db),
+    current_admin: User = Depends(require_roles("ADMIN")),
+):
+    u = db.query(User).filter(User.id == user_id).first()
+    if not u:
+        raise HTTPException(status_code=404, detail="User not found")
+    if u.id == current_admin.id:
+        if req.is_active is False:
+            raise HTTPException(status_code=400, detail="Administrators cannot deactivate their own account")
+        if req.role and req.role.upper() != "ADMIN":
+            raise HTTPException(status_code=400, detail="Administrators cannot demote their own role")
+    if req.full_name is not None:
+        u.full_name = req.full_name
+    if req.email is not None:
+        u.email = req.email
+    if req.role is not None and req.role.upper() in ("ADMIN", "OPERATOR", "VIEWER"):
+        u.role = req.role.upper()
+    if req.is_active is not None:
+        u.is_active = req.is_active
+    db.commit()
+    db.refresh(u)
+    return {"id": u.id, "username": u.username, "email": u.email, "full_name": u.full_name, "role": u.role, "is_active": u.is_active}
+
+
+@router.get("/mqtt/status")
+def mqtt_status(_: User = Depends(require_user)):
+    return get_mqtt_status()
+
+
 # ---------------------------------------------------------------------------
 # Dashboard Overview
 # ---------------------------------------------------------------------------
 @router.get("/dashboard/overview")
-def dashboard_overview(range_days: int = Query(7, ge=1, le=90), db: Session = Depends(get_db)):
+def dashboard_overview(
+    range_days: int = Query(7, ge=1, le=365),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_user),
+):
+    now = datetime.now(timezone.utc)
+    if start_date and end_date:
+        try:
+            cutoff = datetime.fromisoformat(start_date).replace(tzinfo=timezone.utc)
+            end_dt = datetime.fromisoformat(end_date).replace(hour=23, minute=59, second=59, tzinfo=timezone.utc)
+            period_label = f"{start_date} to {end_date}"
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid start_date or end_date format (YYYY-MM-DD)")
+    else:
+        cutoff = now - timedelta(days=range_days)
+        end_dt = now
+        period_label = f"Last {range_days} Days"
+
     locations = db.query(DrainageLocation).all()
     sensors = db.query(Sensor).all()
     incidents = db.query(Incident).order_by(Incident.created_at.desc()).limit(5).all()
     notifications = db.query(Notification).order_by(Notification.created_at.desc()).limit(6).all()
     maintenance = db.query(MaintenanceRecord).order_by(MaintenanceRecord.created_at.desc()).limit(5).all()
-    readings = db.query(SensorReading).order_by(SensorReading.timestamp.desc()).limit(40).all()
+    readings = (
+        db.query(SensorReading)
+        .filter(SensorReading.timestamp >= cutoff, SensorReading.timestamp <= end_dt)
+        .order_by(SensorReading.timestamp.desc())
+        .limit(40)
+        .all()
+    )
 
     kpis = {
         "total_locations": len(locations),
@@ -266,7 +426,31 @@ def dashboard_overview(range_days: int = Query(7, ge=1, le=90), db: Session = De
             {"id": m.id, "title": m.title, "priority": m.priority, "status": m.status, "scheduled_date": m.scheduled_date}
             for m in maintenance
         ],
+        "reporting_period": period_label,
         "data_source": "SIMULATED",
+    }
+
+
+@router.get("/search")
+def global_search(
+    q: str = Query(..., min_length=1, max_length=100),
+    limit: int = Query(5, ge=1, le=20),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_user),
+):
+    term = f"%{q.strip()}%"
+    locs = db.query(DrainageLocation).filter((DrainageLocation.code.ilike(term)) | (DrainageLocation.name.ilike(term))).limit(limit).all()
+    sensors = db.query(Sensor).filter(Sensor.sensor_id.ilike(term)).limit(limit).all()
+    incidents = db.query(Incident).filter(Incident.title.ilike(term)).limit(limit).all()
+    maint = db.query(MaintenanceRecord).filter(MaintenanceRecord.title.ilike(term)).limit(limit).all()
+    notifs = db.query(Notification).filter((Notification.title.ilike(term)) | (Notification.message.ilike(term))).limit(limit).all()
+    return {
+        "query": q,
+        "locations": [{"id": l.id, "label": f"{l.code} – {l.name}", "route": "/monitoring"} for l in locs],
+        "sensors": [{"id": s.id, "label": f"{s.sensor_id} ({s.connection_status})", "route": "/sensors"} for s in sensors],
+        "incidents": [{"id": i.id, "label": i.title, "route": "/emergency"} for i in incidents],
+        "maintenance": [{"id": m.id, "label": m.title, "route": "/maintenance"} for m in maint],
+        "notifications": [{"id": n.id, "label": n.title, "route": "/"} for n in notifs],
     }
 
 
@@ -274,7 +458,7 @@ def dashboard_overview(range_days: int = Query(7, ge=1, le=90), db: Session = De
 # Drainage Locations & Comparison
 # ---------------------------------------------------------------------------
 @router.get("/locations")
-def get_locations(db: Session = Depends(get_db)):
+def get_locations(db: Session = Depends(get_db), _: User = Depends(require_user)):
     locs = db.query(DrainageLocation).all()
     return [
         {
@@ -298,7 +482,7 @@ def get_locations(db: Session = Depends(get_db)):
 
 
 @router.get("/locations/compare")
-def compare_locations(ids: str = Query("1,2,3"), db: Session = Depends(get_db)):
+def compare_locations(ids: str = Query("1,2,3"), db: Session = Depends(get_db), _: User = Depends(require_user)):
     id_list = [int(x.strip()) for x in ids.split(",") if x.strip().isdigit()]
     locs = db.query(DrainageLocation).filter(DrainageLocation.id.in_(id_list)).all()
     if not locs:
@@ -327,7 +511,11 @@ def compare_locations(ids: str = Query("1,2,3"), db: Session = Depends(get_db)):
 # AI Blockage Detection, Flood Forecasting & Root Cause Analysis
 # ---------------------------------------------------------------------------
 @router.post("/ai/blockage")
-def run_blockage_detection(req: BlockagePredictRequest, db: Session = Depends(get_db)):
+def run_blockage_detection(
+    req: BlockagePredictRequest,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("ADMIN", "OPERATOR")),
+):
     loc = db.query(DrainageLocation).filter(DrainageLocation.id == req.location_id).first()
     if not loc:
         raise HTTPException(status_code=404, detail="Location not found")
@@ -348,7 +536,7 @@ def run_blockage_detection(req: BlockagePredictRequest, db: Session = Depends(ge
 
 
 @router.get("/ai/blockage/history")
-def blockage_history(db: Session = Depends(get_db)):
+def blockage_history(db: Session = Depends(get_db), _: User = Depends(require_user)):
     rows = db.query(BlockageDetection).order_by(BlockageDetection.timestamp.desc()).limit(25).all()
     locs = {l.id: l.code for l in db.query(DrainageLocation).all()}
     return [
@@ -367,7 +555,11 @@ def blockage_history(db: Session = Depends(get_db)):
 
 
 @router.post("/ai/flood-forecast")
-def run_flood_forecast(req: FloodForecastRequest, db: Session = Depends(get_db)):
+def run_flood_forecast(
+    req: FloodForecastRequest,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("ADMIN", "OPERATOR")),
+):
     loc = db.query(DrainageLocation).filter(DrainageLocation.id == req.location_id).first()
     if not loc:
         raise HTTPException(status_code=404, detail="Location not found")
@@ -390,7 +582,7 @@ def run_flood_forecast(req: FloodForecastRequest, db: Session = Depends(get_db))
 
 
 @router.get("/ai/flood-forecast/history")
-def flood_forecast_history(db: Session = Depends(get_db)):
+def flood_forecast_history(db: Session = Depends(get_db), _: User = Depends(require_user)):
     rows = db.query(FloodPrediction).order_by(FloodPrediction.timestamp.desc()).limit(25).all()
     locs = {l.id: l.code for l in db.query(DrainageLocation).all()}
     return [
@@ -409,12 +601,16 @@ def flood_forecast_history(db: Session = Depends(get_db)):
 
 
 @router.get("/ai/metrics")
-def get_ml_metrics():
+def get_ml_metrics(_: User = Depends(require_user)):
     return ml_engine.get_metrics()
 
 
 @router.post("/ai/root-cause")
-def run_root_cause(req: RootCauseRequest, db: Session = Depends(get_db)):
+def run_root_cause(
+    req: RootCauseRequest,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("ADMIN", "OPERATOR")),
+):
     loc = db.query(DrainageLocation).filter(DrainageLocation.id == req.location_id).first()
     if not loc:
         raise HTTPException(status_code=404, detail="Location not found")
@@ -433,7 +629,7 @@ def run_root_cause(req: RootCauseRequest, db: Session = Depends(get_db)):
 
 
 @router.get("/ai/root-cause/history")
-def root_cause_history(db: Session = Depends(get_db)):
+def root_cause_history(db: Session = Depends(get_db), _: User = Depends(require_user)):
     rows = db.query(RootCauseAnalysis).order_by(RootCauseAnalysis.timestamp.desc()).limit(20).all()
     locs = {l.id: l.code for l in db.query(DrainageLocation).all()}
     return [
@@ -455,7 +651,7 @@ def root_cause_history(db: Session = Depends(get_db)):
 # Predictive Maintenance
 # ---------------------------------------------------------------------------
 @router.get("/maintenance")
-def list_maintenance(db: Session = Depends(get_db)):
+def list_maintenance(db: Session = Depends(get_db), _: User = Depends(require_user)):
     rows = db.query(MaintenanceRecord).order_by(MaintenanceRecord.created_at.desc()).all()
     locs = {l.id: l for l in db.query(DrainageLocation).all()}
     return [
@@ -477,7 +673,11 @@ def list_maintenance(db: Session = Depends(get_db)):
 
 
 @router.post("/maintenance")
-def create_maintenance(req: MaintenanceCreate, db: Session = Depends(get_db)):
+def create_maintenance(
+    req: MaintenanceCreate,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("ADMIN", "OPERATOR")),
+):
     rec = MaintenanceRecord(**req.model_dump())
     db.add(rec)
     db.commit()
@@ -486,7 +686,12 @@ def create_maintenance(req: MaintenanceCreate, db: Session = Depends(get_db)):
 
 
 @router.patch("/maintenance/{record_id}")
-def update_maintenance(record_id: int, req: MaintenanceUpdate, db: Session = Depends(get_db)):
+def update_maintenance(
+    record_id: int,
+    req: MaintenanceUpdate,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("ADMIN", "OPERATOR")),
+):
     rec = db.query(MaintenanceRecord).filter(MaintenanceRecord.id == record_id).first()
     if not rec:
         raise HTTPException(status_code=404, detail="Maintenance record not found")
@@ -506,7 +711,11 @@ def update_maintenance(record_id: int, req: MaintenanceUpdate, db: Session = Dep
 # What-If Flood Simulator
 # ---------------------------------------------------------------------------
 @router.post("/simulator/run")
-def run_simulation(req: SimulationRequest, db: Session = Depends(get_db)):
+def run_simulation(
+    req: SimulationRequest,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("ADMIN", "OPERATOR")),
+):
     res = ml_engine.predict_flood(req.rainfall_mm_hr, req.water_level_pct, req.flow_rate_lpm, req.capacity_lpm, req.blockage_pct)
     sim_wl = min(100.0, round(req.water_level_pct + req.rainfall_mm_hr * 0.35 + req.blockage_pct * 0.25 - (req.capacity_lpm / 200.0), 1))
     hist = SimulationHistory(
@@ -532,7 +741,7 @@ def run_simulation(req: SimulationRequest, db: Session = Depends(get_db)):
 
 
 @router.get("/simulator/history")
-def simulation_history(db: Session = Depends(get_db)):
+def simulation_history(db: Session = Depends(get_db), _: User = Depends(require_user)):
     rows = db.query(SimulationHistory).order_by(SimulationHistory.created_at.desc()).limit(15).all()
     return [
         {
@@ -554,7 +763,7 @@ def simulation_history(db: Session = Depends(get_db)):
 # Emergency Response Planner (Incidents)
 # ---------------------------------------------------------------------------
 @router.get("/incidents")
-def list_incidents(db: Session = Depends(get_db)):
+def list_incidents(db: Session = Depends(get_db), _: User = Depends(require_user)):
     rows = db.query(Incident).order_by(Incident.created_at.desc()).all()
     locs = {l.id: l for l in db.query(DrainageLocation).all()}
     return [
@@ -575,7 +784,11 @@ def list_incidents(db: Session = Depends(get_db)):
 
 
 @router.post("/incidents")
-def create_incident(req: IncidentCreate, db: Session = Depends(get_db)):
+def create_incident(
+    req: IncidentCreate,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("ADMIN", "OPERATOR")),
+):
     inc = Incident(
         location_id=req.location_id,
         title=req.title,
@@ -591,7 +804,12 @@ def create_incident(req: IncidentCreate, db: Session = Depends(get_db)):
 
 
 @router.patch("/incidents/{incident_id}")
-def update_incident(incident_id: int, req: IncidentUpdate, db: Session = Depends(get_db)):
+def update_incident(
+    incident_id: int,
+    req: IncidentUpdate,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("ADMIN", "OPERATOR")),
+):
     inc = db.query(Incident).filter(Incident.id == incident_id).first()
     if not inc:
         raise HTTPException(status_code=404, detail="Incident not found")
@@ -609,7 +827,7 @@ def update_incident(incident_id: int, req: IncidentUpdate, db: Session = Depends
 # Sensor Health, Weather, Notifications, Assistant, Data & Reports
 # ---------------------------------------------------------------------------
 @router.get("/sensors")
-def list_sensors(db: Session = Depends(get_db)):
+def list_sensors(db: Session = Depends(get_db), _: User = Depends(require_user)):
     rows = db.query(Sensor).all()
     locs = {l.id: l for l in db.query(DrainageLocation).all()}
     return [
@@ -632,7 +850,35 @@ def list_sensors(db: Session = Depends(get_db)):
 
 
 @router.get("/weather")
-def get_weather(db: Session = Depends(get_db)):
+def get_weather(db: Session = Depends(get_db), _: User = Depends(require_user)):
+    api_key = os.getenv("OPENWEATHER_API_KEY", "").strip()
+    city = os.getenv("OPENWEATHER_CITY", "Chennai,IN").strip()
+    mode_row = db.query(SystemSetting).filter(SystemSetting.key == "weather_mode").first()
+    use_live = bool(api_key) and (not mode_row or mode_row.value != "DEMO_MODE")
+
+    if use_live:
+        try:
+            resp = httpx.get(
+                "https://api.openweathermap.org/data/2.5/weather",
+                params={"q": city, "appid": api_key, "units": "metric"},
+                timeout=5.0,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                rain_1h = float(data.get("rain", {}).get("1h", 0.0))
+                return {
+                    "location_name": data.get("name", city),
+                    "temperature_c": float(data["main"]["temp"]),
+                    "humidity_pct": float(data["main"]["humidity"]),
+                    "rainfall_mm_hr": rain_1h,
+                    "condition": data["weather"][0]["description"].title() if data.get("weather") else "Clear",
+                    "forecast": [],
+                    "source": "LIVE_API",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+        except Exception:
+            pass
+
     w = db.query(WeatherRecord).order_by(WeatherRecord.timestamp.desc()).first()
     if not w:
         return {"source": "DEMO_MODE", "temperature_c": 29.0, "humidity_pct": 75.0, "rainfall_mm_hr": 12.0, "condition": "Demo Showers", "forecast": []}
@@ -643,13 +889,13 @@ def get_weather(db: Session = Depends(get_db)):
         "rainfall_mm_hr": w.rainfall_mm_hr,
         "condition": w.condition,
         "forecast": json.loads(w.forecast_json),
-        "source": w.source,
+        "source": "DEMO_MODE",
         "timestamp": w.timestamp.isoformat(),
     }
 
 
 @router.get("/notifications")
-def list_notifications(db: Session = Depends(get_db)):
+def list_notifications(db: Session = Depends(get_db), _: User = Depends(require_user)):
     rows = db.query(Notification).order_by(Notification.created_at.desc()).limit(30).all()
     return [
         {
@@ -666,7 +912,11 @@ def list_notifications(db: Session = Depends(get_db)):
 
 
 @router.patch("/notifications/{notif_id}/read")
-def mark_notification_read(notif_id: int, db: Session = Depends(get_db)):
+def mark_notification_read(
+    notif_id: int,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("ADMIN", "OPERATOR")),
+):
     n = db.query(Notification).filter(Notification.id == notif_id).first()
     if not n:
         raise HTTPException(status_code=404, detail="Notification not found")
@@ -676,7 +926,11 @@ def mark_notification_read(notif_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/assistant/query")
-def query_assistant(req: AssistantQuery, db: Session = Depends(get_db)):
+def query_assistant(
+    req: AssistantQuery,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_user),
+):
     q = req.question.lower()
     locs = db.query(DrainageLocation).all()
     incidents = db.query(Incident).filter(Incident.status != "Resolved").all()
@@ -684,10 +938,41 @@ def query_assistant(req: AssistantQuery, db: Session = Depends(get_db)):
 
     highest = max(locs, key=lambda l: l.water_level_pct + l.blockage_pct) if locs else None
     critical_locs = [l for l in locs if l.risk_level in ("High", "Critical")]
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if gemini_key:
+        context = (
+            f"Verified DB Snapshot ({now_str}): {len(locs)} locations, {len(critical_locs)} High/Critical "
+            f"({', '.join(l.code for l in critical_locs)}), {len(incidents)} active incidents, "
+            f"{len(maint)} pending maintenance tasks. Highest risk: "
+            f"{f'{highest.code} ({highest.water_level_pct}% water, {highest.blockage_pct}% blockage)' if highest else 'N/A'}."
+        )
+        try:
+            resp = httpx.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={gemini_key}",
+                json={
+                    "contents": [
+                        {
+                            "parts": [
+                                {
+                                    "text": f"You are DRAINOVA AI Assistant. Answer using ONLY this verified data (never invent readings): {context}\n\nQuestion: {req.question}"
+                                }
+                            ]
+                        }
+                    ]
+                },
+                timeout=8.0,
+            )
+            if resp.status_code == 200:
+                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                return {"answer": text, "source": "LLM_API", "timestamp": now_str}
+        except Exception:
+            pass
 
     if "highest" in q or "risk" in q:
         ans = (
-            f"The highest-risk location is {highest.code} ({highest.name}) with "
+            f"[{now_str}] The highest-risk location is {highest.code} ({highest.name}) with "
             f"{highest.water_level_pct:.1f}% water level, {highest.blockage_pct:.1f}% blockage, "
             f"and {highest.risk_level} flood risk."
             if highest
@@ -695,23 +980,23 @@ def query_assistant(req: AssistantQuery, db: Session = Depends(get_db)):
         )
     elif "how many" in q or "critical" in q:
         codes = ", ".join(l.code for l in critical_locs) or "None"
-        ans = f"There are {len(critical_locs)} High/Critical risk drains: {codes}."
+        ans = f"[{now_str}] There are {len(critical_locs)} High/Critical risk drains: {codes}."
     elif "maintenance" in q:
-        ans = f"There are {len(maint)} pending maintenance tasks. Top priority: {maint[0].title}." if maint else "All maintenance tasks are completed."
+        ans = f"[{now_str}] There are {len(maint)} pending maintenance tasks. Top priority: {maint[0].title}." if maint else "All maintenance tasks are completed."
     elif "incident" in q or "emergency" in q:
-        ans = f"There are {len(incidents)} active incidents. Latest: {incidents[0].title} ({incidents[0].status})." if incidents else "No active incidents."
+        ans = f"[{now_str}] There are {len(incidents)} active incidents. Latest: {incidents[0].title} ({incidents[0].status})." if incidents else "No active incidents."
     else:
         ans = (
-            f"DRAINOVA AI Summary: Monitoring {len(locs)} locations. "
+            f"[{now_str}] DRAINOVA AI Summary: Monitoring {len(locs)} locations. "
             f"{len(critical_locs)} are High/Critical risk, {len(incidents)} active incidents, "
             f"and {len(maint)} pending maintenance tasks. Highest risk: {highest.code if highest else 'N/A'}."
         )
 
-    return {"answer": ans, "source": "DATABASE_RULE_ENGINE"}
+    return {"answer": ans, "source": "DATABASE_RULE_ENGINE", "timestamp": now_str}
 
 
 @router.get("/data/sample-csv")
-def download_sample_csv():
+def download_sample_csv(_: User = Depends(require_user)):
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["location_code", "water_level_pct", "flow1_lpm", "flow2_lpm", "rainfall_mm_hr"])
@@ -725,7 +1010,11 @@ def download_sample_csv():
 
 
 @router.post("/data/upload-csv")
-async def upload_csv(file: UploadFile = File(...), db: Session = Depends(get_db)):
+async def upload_csv(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("ADMIN", "OPERATOR")),
+):
     content = (await file.read()).decode("utf-8", errors="replace")
     reader = csv.DictReader(io.StringIO(content))
     locs = {l.code: l for l in db.query(DrainageLocation).all()}
@@ -752,7 +1041,7 @@ async def upload_csv(file: UploadFile = File(...), db: Session = Depends(get_db)
 
 
 @router.get("/reports/pdf")
-def download_pdf_report(db: Session = Depends(get_db)):
+def download_pdf_report(db: Session = Depends(get_db), _: User = Depends(require_user)):
     pdf_bytes = generate_pdf_report(db)
     return Response(
         content=pdf_bytes,
@@ -762,13 +1051,17 @@ def download_pdf_report(db: Session = Depends(get_db)):
 
 
 @router.get("/settings")
-def get_settings(db: Session = Depends(get_db)):
+def get_settings(db: Session = Depends(get_db), _: User = Depends(require_user)):
     rows = db.query(SystemSetting).all()
     return {r.key: r.value for r in rows}
 
 
 @router.put("/settings")
-def update_setting(req: SettingUpdate, db: Session = Depends(get_db)):
+def update_setting(
+    req: SettingUpdate,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_roles("ADMIN")),
+):
     row = db.query(SystemSetting).filter(SystemSetting.key == req.key).first()
     if row:
         row.value = req.value
