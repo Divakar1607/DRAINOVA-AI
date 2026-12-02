@@ -8,16 +8,19 @@ export function AuthProvider({ children }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    const onUnauthorized = () => setUser(null);
+    window.addEventListener("dg-unauthorized", onUnauthorized);
     const token = localStorage.getItem("dg_token");
     if (!token) {
       setLoading(false);
-      return;
+      return () => window.removeEventListener("dg-unauthorized", onUnauthorized);
     }
     enterpriseApi
       .me()
       .then((u) => setUser(u))
       .catch(() => localStorage.removeItem("dg_token"))
       .finally(() => setLoading(false));
+    return () => window.removeEventListener("dg-unauthorized", onUnauthorized);
   }, []);
 
   const login = async (username, password) => {
