@@ -345,7 +345,9 @@ class DrainGuardMLEngine:
             "supporting_evidence": evidence,
             "confidence": conf,
             "recommended_action": actions.get(primary, "Inspect drainage node."),
-            "disclaimer": "Probable cause inferred from sensor telemetry; physical inspection required for confirmation.",
+            "analysis_method": "RULE_BASED_HYDRAULIC",
+            "is_ml_prediction": False,
+            "disclaimer": "Rule-based hydraulic inference (not a trained ML prediction); physical inspection required for confirmation.",
         }
 
     def detect_sensor_anomaly(
