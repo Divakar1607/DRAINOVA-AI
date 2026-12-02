@@ -36,15 +36,52 @@ const RISK_COLORS = {
 export default function OverviewDashboard() {
   const [data, setData] = useState(null);
   const [rangeDays, setRangeDays] = useState(7);
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
   const [loading, setLoading] = useState(true);
+  const [wsStatus, setWsStatus] = useState("Connecting");
 
   useEffect(() => {
     setLoading(true);
     enterpriseApi
-      .getDashboardOverview(rangeDays)
+      .getDashboardOverview(rangeDays, startDate, endDate)
       .then(setData)
       .finally(() => setLoading(false));
-  }, [rangeDays]);
+  }, [rangeDays, startDate, endDate]);
+
+  useEffect(() => {
+    const token = localStorage.getItem("dg_token");
+    if (!token) return;
+    const wsUrl = enterpriseApi.API_BASE.replace(/^http/, "ws") + `/api/ws/telemetry?token=${encodeURIComponent(token)}`;
+    let ws;
+    let timer;
+    let closed = false;
+
+    const connect = () => {
+      ws = new WebSocket(wsUrl);
+      ws.onopen = () => setWsStatus("Live WS");
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.locations) {
+            setData((prev) => (prev ? { ...prev, locations: msg.locations } : prev));
+          }
+        } catch {}
+      };
+      ws.onclose = () => {
+        if (!closed) {
+          setWsStatus("Reconnecting");
+          timer = setTimeout(connect, 4000);
+        }
+      };
+    };
+    connect();
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+      ws?.close();
+    };
+  }, []);
 
   if (loading || !data) {
     return (
@@ -82,22 +119,30 @@ export default function OverviewDashboard() {
             Real-time hydraulic telemetry, AI risk intelligence &amp; predictive maintenance
           </p>
         </div>
-        <div className="flex items-center gap-2 bg-charcoal-900/80 border border-emerald-500/20 p-1 rounded-xl">
+        <div className="flex items-center gap-2">
+          <span className={`text-[11px] px-2.5 py-1 rounded-full border font-medium ${wsStatus === "Live WS" ? "bg-emerald-50 border-emerald-200 text-emerald-700" : "bg-amber-50 border-amber-200 text-amber-700"}`}>
+            ● {wsStatus}
+          </span>
+          <div className="flex items-center gap-2 bg-charcoal-900/80 border border-emerald-500/20 p-1 rounded-xl">
           {[
             [1, "Today"],
-            [7, "Last 7 Days"],
-            [30, "Last 30 Days"],
+            [7, "7D"],
+            [30, "30D"],
+            [90, "90D"],
           ].map(([days, label]) => (
             <button
               key={days}
-              onClick={() => setRangeDays(days)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
-                rangeDays === days ? "bg-emerald-700 text-white" : "text-emerald-200/70 hover:text-white"
+              onClick={() => { setStartDate(""); setEndDate(""); setRangeDays(days); }}
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${
+                !startDate && rangeDays === days ? "bg-emerald-600 text-white" : "text-slate-600 hover:text-slate-900"
               }`}
             >
               {label}
             </button>
           ))}
+          <input type="date" aria-label="Start date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs text-slate-700" />
+          <input type="date" aria-label="End date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs text-slate-700" />
+          </div>
         </div>
       </div>
 
