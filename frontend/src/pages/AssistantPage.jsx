@@ -11,17 +11,25 @@ const QUICK_PROMPTS = [
 
 export default function AssistantPage() {
   const [messages, setMessages] = useState([
-    { role: "assistant", text: "Hello! I am the DRAINOVA AI Intelligence Assistant. Ask me about live drainage risk, incidents, or maintenance." },
+    { role: "assistant", text: "Hello! I am the DRAINOVA AI Intelligence Assistant. Ask me about live drainage risk, incidents, or maintenance.", source: "SYSTEM" },
   ]);
   const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
 
   const ask = async (q) => {
     const question = (q || input).trim();
-    if (!question) return;
+    if (!question || busy) return;
     setMessages((prev) => [...prev, { role: "user", text: question }]);
     if (!q) setInput("");
-    const res = await enterpriseApi.queryAssistant(question);
-    setMessages((prev) => [...prev, { role: "assistant", text: res.answer }]);
+    setBusy(true);
+    try {
+      const res = await enterpriseApi.queryAssistant(question);
+      setMessages((prev) => [...prev, { role: "assistant", text: res.answer, source: res.source }]);
+    } catch (err) {
+      setMessages((prev) => [...prev, { role: "assistant", text: `Error: ${err.message}. Please retry.`, source: "ERROR" }]);
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
