@@ -12,6 +12,11 @@ async function request(path, options = {}) {
     ...(options.headers || {}),
   };
   const res = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  if (res.status === 401) {
+    localStorage.removeItem("dg_token");
+    window.dispatchEvent(new Event("dg-unauthorized"));
+    throw new Error("Session expired or unauthorized. Please sign in again.");
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(err.detail || "API request failed");
@@ -31,8 +36,19 @@ export const enterpriseApi = {
     request("/api/auth/register", { method: "POST", body: JSON.stringify(payload) }),
   me: () => request("/api/auth/me"),
   getUsers: () => request("/api/users"),
+  createUser: (payload) => request("/api/users", { method: "POST", body: JSON.stringify(payload) }),
+  updateUser: (id, payload) => request(`/api/users/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  getMqttStatus: () => request("/api/mqtt/status"),
 
-  getDashboardOverview: (rangeDays = 7) => request(`/api/dashboard/overview?range_days=${rangeDays}`),
+  getDashboardOverview: (rangeDays = 7, startDate = "", endDate = "") => {
+    const params = new URLSearchParams({ range_days: String(rangeDays) });
+    if (startDate && endDate) {
+      params.set("start_date", startDate);
+      params.set("end_date", endDate);
+    }
+    return request(`/api/dashboard/overview?${params.toString()}`);
+  },
+  globalSearch: (q) => request(`/api/search?q=${encodeURIComponent(q)}`),
   getLocations: () => request("/api/locations"),
   compareLocations: (ids) => request(`/api/locations/compare?ids=${ids.join(",")}`),
 
